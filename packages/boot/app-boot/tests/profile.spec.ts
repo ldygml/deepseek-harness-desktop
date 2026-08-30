@@ -693,6 +693,45 @@ describe('healProfilesModuleFallback', () => {
     }
   })
 
+  it('mirrors dsh.client and copies the real client bundle into a packaged proxy', async () => {
+    const anchor = stageInstallation({ 'bundle-a': { patch: '[]\n' } })
+    const bundleDir = join(anchor, '..', 'node_modules', 'bundle-a')
+    const bundleManifest = JSON.parse(readFileSync(join(bundleDir, 'package.json'), 'utf8')) as Record<string, unknown>
+    bundleManifest.dsh = { client: { platform: 'web', inject: ['bundle-b'], immediately: true } }
+    bundleManifest.exports = {
+      '.': './index.js',
+      './client': './client.js',
+    }
+    writeFileSync(join(bundleDir, 'package.json'), JSON.stringify(bundleManifest))
+    writeFileSync(join(bundleDir, 'client.js'), 'export const clientBundle = "real-bytes"\n')
+    const home = tmp()
+    Object.defineProperty(process, 'pkg', { configurable: true, value: {} })
+    try {
+      await healProfilesModuleFallback({ installAnchor: anchor, home })
+      const proxy = join(home, 'profiles', 'node_modules', 'bundle-a')
+      const proxyManifest = JSON.parse(readFileSync(join(proxy, 'package.json'), 'utf8')) as {
+        exports: Record<string, string>
+        dsh: { client?: unknown; moduleFallback: { targets: Record<string, string> } }
+      }
+      expect(proxyManifest.exports['./client']).toBe('./client.js')
+      expect(proxyManifest.dsh.client).toEqual({ platform: 'web', inject: ['bundle-b'], immediately: true })
+      expect(proxyManifest.dsh.moduleFallback.targets['./client'])
+        .toEqual(expect.stringContaining('/bundle-a/client.js'))
+      expect(readFileSync(join(proxy, 'client.js'), 'utf8')).toBe('export const clientBundle = "real-bytes"\n')
+      // ESM importers keep working through the entry shim, and the freshness
+      // check still passes on the next heal.
+      await expect(import(join(proxy, 'entry-1.js'))).resolves.toMatchObject({ clientBundle: 'real-bytes' })
+      await healProfilesModuleFallback({ installAnchor: anchor, home })
+      expect(readFileSync(join(proxy, 'client.js'), 'utf8')).toBe('export const clientBundle = "real-bytes"\n')
+      // A proxy missing the copied bundle is stale: the next heal restores it.
+      rmSync(join(proxy, 'client.js'))
+      await healProfilesModuleFallback({ installAnchor: anchor, home })
+      expect(readFileSync(join(proxy, 'client.js'), 'utf8')).toBe('export const clientBundle = "real-bytes"\n')
+    } finally {
+      delete (process as NodeJS.Process & { pkg?: unknown }).pkg
+    }
+  })
+
   it('resolves import-only exports from each package installation', async () => {
     const anchor = stageInstallation({
       'bundle-a': { patch: '[]\n', deps: { 'nested-esm': '0.0.0' } },

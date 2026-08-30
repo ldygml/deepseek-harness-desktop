@@ -12,7 +12,7 @@
  * @module @deepseek-ai/dsh-agent-presets/authoring
  */
 
-import { chmod, cp, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { expandHomePath } from '@deepseek-ai/dsh-home-paths'
@@ -112,6 +112,29 @@ async function tightenModes(dir: string): Promise<void> {
 }
 
 /**
+ * Recursively copy one preset directory to a fresh destination.
+ *
+ * `fs.cp` cannot read bundled source paths inside pkg's virtual filesystem,
+ * so the walk uses the patched primitives instead; `stat` follows links,
+ * which is exactly what `cp(..., { dereference: true })` did for a source
+ * that never ships symlinks.
+ * @param source - the preset directory to copy.
+ * @param destination - the new preset directory, created by this walk.
+ */
+async function copyPresetTree(source: string, destination: string): Promise<void> {
+  await mkdir(destination, { recursive: true })
+  for (const name of await readdir(source)) {
+    const from = join(source, name)
+    const to = join(destination, name)
+    if ((await stat(from)).isDirectory()) {
+      await copyPresetTree(from, to)
+    } else {
+      await writeFile(to, await readFile(from))
+    }
+  }
+}
+
+/**
  * Create a preset by copying an existing one's whole directory.
  *
  * The copy carries everything the source directory holds — composition,
@@ -146,9 +169,7 @@ export async function copyComposition(
   // refusal rather than a filesystem error code.
   if (await occupied(dir)) throw new PresetExistsError(id)
   try {
-    await cp(dirname(source.path), dir, {
-      recursive: true, dereference: true, force: false, errorOnExist: true,
-    })
+    await copyPresetTree(dirname(source.path), dir)
     await tightenModes(dir)
     const rendered = renderPresetMetadata({
       ...name === undefined ? {} : { name },

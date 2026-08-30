@@ -29,7 +29,7 @@ import {
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { applyEntryPatches, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
@@ -335,7 +335,11 @@ interface ModuleProxyManifest {
   private: true
   type: 'module'
   exports: Record<string, string>
-  dsh: { moduleFallback: { targets: Record<string, string> } }
+  dsh: {
+    /** Mirrored `dsh.client` declaration so client-modules can discover browser bundles behind a proxy. */
+    client?: unknown
+    moduleFallback: { targets: Record<string, string> }
+  }
 }
 
 interface ModuleProxyRecord {
@@ -379,9 +383,10 @@ function packageEntryFromPackage(
 function packageProxySource(
   packageName: string,
   packageDir: string,
-): { version: string; targets: Record<string, string> } {
+): { version: string; targets: Record<string, string>; dshClient?: unknown } {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
     bin?: unknown
+    dsh?: unknown
     exports?: unknown
     main?: unknown
     types?: unknown
@@ -391,17 +396,24 @@ function packageProxySource(
   if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
     throw new Error(`dsh: installed package ${packageName} must declare a non-empty version`)
   }
+  const dshClient = manifest.dsh !== null && typeof manifest.dsh === 'object'
+    ? (manifest.dsh as Record<string, unknown>).client
+    : undefined
   const declared = manifest.exports
   if (declared === undefined) {
     const main = typeof manifest.main === 'string' && manifest.main.length > 0 ? manifest.main : undefined
     const entry = join(packageDir, main ?? 'index')
     try {
       const resolved = createRequire(join(packageDir, 'package.json')).resolve(entry)
-      return { version: manifest.version, targets: { '.': pathToFileURL(resolved).href } }
+      return {
+        version: manifest.version,
+        targets: { '.': pathToFileURL(resolved).href },
+        ...(dshClient === undefined ? {} : { dshClient }),
+      }
     } catch (error) {
       if (main === undefined
         && (manifest.bin !== undefined || manifest.types !== undefined || manifest.typings !== undefined)) {
-        return { version: manifest.version, targets: {} }
+        return { version: manifest.version, targets: {}, ...(dshClient === undefined ? {} : { dshClient }) }
       }
       throw new Error(`dsh: installed package ${packageName} main entry is missing at ${entry}`, { cause: error })
     }
@@ -422,7 +434,7 @@ function packageProxySource(
     )
     if (target !== undefined) targets[subpath] = target
   }
-  return { version: manifest.version, targets }
+  return { version: manifest.version, targets, ...(dshClient === undefined ? {} : { dshClient }) }
 }
 
 /**
@@ -436,9 +448,13 @@ function ensureModuleProxy(
   packageName: string,
   version: string,
   targets: Record<string, string>,
+  dshClient: unknown,
 ): void {
   const proxyExports = Object.fromEntries(
-    Object.keys(targets).map((subpath, index) => [subpath, `./entry-${index}.js`]),
+    Object.keys(targets).map((subpath, index) => [
+      subpath,
+      subpath === './client' ? './client.js' : `./entry-${index}.js`,
+    ]),
   )
   const manifest: ModuleProxyManifest = {
     name: packageName,
@@ -446,7 +462,10 @@ function ensureModuleProxy(
     private: true,
     type: 'module',
     exports: proxyExports,
-    dsh: { moduleFallback: { targets } },
+    dsh: {
+      ...(dshClient === undefined ? {} : { client: dshClient }),
+      moduleFallback: { targets },
+    },
   }
   let stat
   try {
@@ -465,12 +484,19 @@ function ensureModuleProxy(
     }
     if (existing.version === version
       && JSON.stringify(existing.dsh.moduleFallback.targets) === JSON.stringify(targets)
-      && Object.keys(targets).every((_, index) => existsSync(join(link, `entry-${index}.js`)))) return
+      && Object.keys(targets).every((_, index) => existsSync(join(link, `entry-${index}.js`)))
+      && (dshClient === undefined || existsSync(join(link, 'client.js')))) return
     rmSync(link, { recursive: true })
   }
   mkdirSync(link, { recursive: true })
   writeFileSync(join(link, 'package.json'), JSON.stringify(manifest, undefined, 2) + '\n')
-  for (const [index, target] of Object.values(targets).entries()) {
+  for (const [index, [subpath, target]] of Object.entries(targets).entries()) {
+    if (subpath === './client') {
+      // The client-modules scan reads the exact browser bundle behind
+      // exports["./client"]; a re-export shim would serve the proxy's stub.
+      // Copy the real bundle next to the ESM entry that keeps importers working.
+      writeFileSync(join(link, 'client.js'), readFileSync(fileURLToPath(target)))
+    }
     const specifier = JSON.stringify(target)
     writeFileSync(
       join(link, `entry-${index}.js`),
@@ -481,7 +507,13 @@ function ensureModuleProxy(
 
 type ModuleFallbackEntry =
   | { kind: 'symlink'; packageName: string; packageDir: string }
-  | { kind: 'proxy'; packageName: string; version: string; targets: Record<string, string> }
+  | {
+    kind: 'proxy'
+    packageName: string
+    version: string
+    targets: Record<string, string>
+    dshClient?: unknown
+  }
 
 /** Read one package manifest used while traversing a module-fallback dependency graph. */
 function readModuleFallbackManifest(anchor: string): ProfileManifest {
@@ -526,7 +558,13 @@ function resolveModuleFallbackEntries(
       const source = packageProxySource(packageName, packageDir)
       return Object.keys(source.targets).length === 0
         ? []
-        : [{ kind: 'proxy' as const, packageName, version: source.version, targets: source.targets }]
+        : [{
+          kind: 'proxy' as const,
+          packageName,
+          version: source.version,
+          targets: source.targets,
+          ...(source.dshClient === undefined ? {} : { dshClient: source.dshClient }),
+        }]
     })
   return { entries, packageNames: new Set(links.keys()) }
 }
@@ -544,6 +582,7 @@ function moduleFallbackEntryCurrent(modulesDir: string, entry: ModuleFallbackEnt
     return existing?.version === entry.version
       && JSON.stringify(existing.dsh?.moduleFallback?.targets) === JSON.stringify(entry.targets)
       && Object.keys(entry.targets).every((_, index) => existsSync(join(link, `entry-${index}.js`)))
+      && (entry.dshClient === undefined || existsSync(join(link, 'client.js')))
   } catch {
     return false
   }
@@ -597,7 +636,7 @@ function healProfilesModuleFallbackLocked(entries: readonly ModuleFallbackEntry[
     const link = join(modulesDir, entry.packageName)
     mkdirSync(dirname(link), { recursive: true })
     if (entry.kind === 'proxy') {
-      ensureModuleProxy(link, entry.packageName, entry.version, entry.targets)
+      ensureModuleProxy(link, entry.packageName, entry.version, entry.targets, entry.dshClient)
     } else {
       ensureSymlink(link, entry.packageDir)
     }
